@@ -5,7 +5,9 @@ import {
   isInterceptionRouteAppPath,
 } from '../../../shared/lib/router/utils/interception-routes'
 import {
+  UNDERSCORE_GLOBAL_ERROR_ROUTE,
   UNDERSCORE_GLOBAL_ERROR_ROUTE_ENTRY,
+  UNDERSCORE_NOT_FOUND_ROUTE,
   UNDERSCORE_NOT_FOUND_ROUTE_ENTRY,
 } from '../../../shared/lib/entry-constants'
 
@@ -16,6 +18,12 @@ type AppPathNormalizer = {
 export type NormalizeCatchAllRoutesOptions = {
   strictRouteMatching?: boolean
   defaultAppPaths?: Iterable<string>
+}
+
+export type IncompatibleParallelRouteSlots = {
+  layoutPath: string
+  route: string
+  missingSlots: string[]
 }
 
 type ParallelRouteLevel = {
@@ -47,11 +55,7 @@ export function normalizeCatchAllRoutes(
   }: NormalizeCatchAllRoutesOptions = {}
 ): string[] {
   const pageAppPaths = strictRouteMatching
-    ? new Set(
-        Object.values(appPaths)
-          .flat()
-          .filter((appPath) => appPath.endsWith('/page'))
-      )
+    ? new Set(Object.values(appPaths).flat().filter(isUserAppPageRoute))
     : undefined
   const catchAllRoutes = [
     ...new Set(
@@ -102,7 +106,7 @@ export function normalizeCatchAllRoutes(
   }
 
   if (strictRouteMatching) {
-    pruneUnrenderableRoutes(appPaths, defaultAppPaths)
+    pruneUnrenderableCatchAllRoutes(appPaths, defaultAppPaths)
 
     const matchedAppPaths = new Set(Object.values(appPaths).flat())
     return [...pageAppPaths!]
@@ -114,14 +118,97 @@ export function normalizeCatchAllRoutes(
 }
 
 /**
- * Removes routes that can never render because a declared slot at a matching
- * layout level has neither a matching page nor an explicit default.
+ * Finds ordinary route matchers that cannot construct every slot owned by a
+ * layout. Interception routes are partial updates and intentionally use
+ * different matching semantics.
+ */
+export function findIncompatibleParallelRouteSlots(
+  appPaths: Record<string, string[]>,
+  defaultAppPaths: Iterable<string> = []
+): IncompatibleParallelRouteSlots[] {
+  const allAppPaths = new Set([
+    ...Object.entries(appPaths)
+      .filter(([route]) => !isBuiltin(route))
+      .flatMap(([, matchedAppPaths]) => matchedAppPaths)
+      .filter(isUserAppPageRoute),
+    ...[...defaultAppPaths].filter((appPath) => !isBuiltin(appPath)),
+  ])
+  const levelsByParent = collectParallelRouteLevels(allAppPaths)
+  const incompatibleRoutes: IncompatibleParallelRouteSlots[] = []
+
+  for (const [route, matchedAppPaths] of Object.entries(appPaths)) {
+    if (isBuiltin(route) || isInterceptionRouteAppPath(route)) continue
+
+    // Interception branches can be carried alongside an ordinary matcher, but
+    // they retain state instead of satisfying a hard-navigation slot.
+    const ordinaryAppPaths = matchedAppPaths.filter(
+      (appPath) =>
+        isUserAppPageRoute(appPath) && !isInterceptionRouteAppPath(appPath)
+    )
+    if (ordinaryAppPaths.length === 0) continue
+
+    for (const {
+      parentSegments,
+      namedSlots,
+      hasChildrenSlot,
+    } of levelsByParent.values()) {
+      if (
+        !ordinaryAppPaths.some((appPath) =>
+          hasPathPrefix(splitAppPath(appPath), parentSegments)
+        )
+      ) {
+        continue
+      }
+
+      const siblingSlots = [
+        ...(hasChildrenSlot ? ['children'] : []),
+        ...namedSlots,
+      ]
+      const missingSlots = siblingSlots.filter((slot) => {
+        const hasMatchedPage = ordinaryAppPaths.some((appPath) =>
+          isPathInSlot(appPath, parentSegments, slot)
+        )
+        const hasDefault = allAppPaths.has(
+          getDefaultAppPath(parentSegments, slot)
+        )
+        return !hasMatchedPage && !hasDefault
+      })
+
+      if (missingSlots.length > 0) {
+        incompatibleRoutes.push({
+          layoutPath: `/${parentSegments.join('/')}`,
+          route,
+          missingSlots: missingSlots.sort(),
+        })
+      }
+    }
+  }
+
+  return incompatibleRoutes.sort((a, b) =>
+    a.layoutPath === b.layoutPath
+      ? a.route.localeCompare(b.route)
+      : a.layoutPath.localeCompare(b.layoutPath)
+  )
+}
+
+function isBuiltin(appPath: string): boolean {
+  return (
+    appPath === UNDERSCORE_NOT_FOUND_ROUTE ||
+    appPath === UNDERSCORE_NOT_FOUND_ROUTE_ENTRY ||
+    appPath === UNDERSCORE_GLOBAL_ERROR_ROUTE ||
+    appPath === UNDERSCORE_GLOBAL_ERROR_ROUTE_ENTRY
+  )
+}
+
+/**
+ * Removes catch-all-derived routes that can never render because another slot
+ * at the same level has neither a matching page nor an explicit default.
  *
  * The built-in default for such a slot always calls `notFound()`. Keeping the
  * route in the matcher set would therefore retain a matcher that can never
  * construct a complete loader tree.
  */
-function pruneUnrenderableRoutes(
+function pruneUnrenderableCatchAllRoutes(
   appPaths: Record<string, string[]>,
   defaultAppPaths: Iterable<string>
 ) {
@@ -131,6 +218,80 @@ function pruneUnrenderableRoutes(
       (appPath) => !isBuiltinAppPageEntry(appPath)
     ),
   ])
+  const levelsByParent = collectParallelRouteLevels(allAppPaths)
+
+  for (const [route, matchedAppPaths] of Object.entries(appPaths)) {
+    const catchAllAppPaths = matchedAppPaths.filter(
+      (appPath) => isUserAppPageRoute(appPath) && isCatchAll(appPath)
+    )
+
+    if (
+      catchAllAppPaths.some((catchAllAppPath) => {
+        const catchAllSegments = splitAppPath(catchAllAppPath).slice(0, -1)
+        const interceptionMarkerIndex = catchAllSegments.findIndex((segment) =>
+          INTERCEPTION_ROUTE_MARKERS.some((marker) =>
+            segment.startsWith(marker)
+          )
+        )
+
+        for (const {
+          parentSegments,
+          namedSlots,
+          hasChildrenSlot,
+        } of levelsByParent.values()) {
+          if (!hasPathPrefix(catchAllSegments, parentSegments)) continue
+
+          const catchAllSlot = getSlotAtParent(catchAllSegments, parentSegments)
+          const siblingSlots = [
+            ...(hasChildrenSlot ? ['children'] : []),
+            ...namedSlots,
+          ]
+          // An interception response replaces one slot while retaining every
+          // sibling owned by layouts up to the interception marker. Those
+          // siblings use the null retain marker rather than a page or default.
+          // Slots inside the newly selected subtree still match normally.
+          const retainsInterceptionSiblings =
+            interceptionMarkerIndex !== -1 &&
+            parentSegments.length <= interceptionMarkerIndex
+
+          for (const siblingSlot of siblingSlots) {
+            if (siblingSlot === catchAllSlot) continue
+
+            const hasMatchedPage = matchedAppPaths.some((appPath) =>
+              isPathInSlot(appPath, parentSegments, siblingSlot)
+            )
+            const hasDefault = allAppPaths.has(
+              getDefaultAppPath(parentSegments, siblingSlot)
+            )
+
+            if (
+              !hasMatchedPage &&
+              !hasDefault &&
+              !retainsInterceptionSiblings
+            ) {
+              return true
+            }
+          }
+        }
+
+        return false
+      })
+    ) {
+      const nonPageAppPaths = matchedAppPaths.filter(
+        (appPath) => !isUserAppPageRoute(appPath)
+      )
+      if (nonPageAppPaths.length === 0) {
+        delete appPaths[route]
+      } else {
+        appPaths[route] = nonPageAppPaths
+      }
+    }
+  }
+}
+
+function collectParallelRouteLevels(
+  allAppPaths: Iterable<string>
+): Map<string, ParallelRouteLevel> {
   const levelsByParent = new Map<string, ParallelRouteLevel>()
 
   for (const appPath of allAppPaths) {
@@ -163,27 +324,7 @@ function pruneUnrenderableRoutes(
     }
   }
 
-  for (const [route, matchedAppPaths] of Object.entries(appPaths)) {
-    const matchedPageAppPaths = matchedAppPaths.filter(isUserAppPageRoute)
-    if (matchedPageAppPaths.length === 0) continue
-
-    if (
-      hasIncompleteParallelRoute(
-        matchedPageAppPaths,
-        levelsByParent.values(),
-        allAppPaths
-      )
-    ) {
-      const nonPageAppPaths = matchedAppPaths.filter(
-        (appPath) => !isUserAppPageRoute(appPath)
-      )
-      if (nonPageAppPaths.length === 0) {
-        delete appPaths[route]
-      } else {
-        appPaths[route] = nonPageAppPaths
-      }
-    }
-  }
+  return levelsByParent
 }
 
 function isUserAppPageRoute(appPath: string): boolean {
@@ -195,53 +336,6 @@ function isBuiltinAppPageEntry(appPath: string): boolean {
     appPath === UNDERSCORE_NOT_FOUND_ROUTE_ENTRY ||
     appPath === UNDERSCORE_GLOBAL_ERROR_ROUTE_ENTRY
   )
-}
-
-function hasIncompleteParallelRoute(
-  matchedAppPaths: string[],
-  levels: Iterable<ParallelRouteLevel>,
-  allAppPaths: Set<string>
-): boolean {
-  const matchedSegments = matchedAppPaths.map((appPath) =>
-    splitAppPath(appPath).slice(0, -1)
-  )
-
-  for (const { parentSegments, namedSlots, hasChildrenSlot } of levels) {
-    const pathsAtLevel = matchedSegments.filter((segments) =>
-      hasPathPrefix(segments, parentSegments)
-    )
-    if (pathsAtLevel.length === 0) continue
-
-    // An interception response replaces one slot while retaining every
-    // sibling owned by layouts up to the interception marker. Those siblings
-    // use the null retain marker rather than a page or default. Slots inside
-    // the newly selected subtree still match normally.
-    const retainsInterceptionSiblings = pathsAtLevel.some((segments) => {
-      const interceptionMarkerIndex = segments.findIndex((segment) =>
-        INTERCEPTION_ROUTE_MARKERS.some((marker) => segment.startsWith(marker))
-      )
-      return (
-        interceptionMarkerIndex !== -1 &&
-        parentSegments.length <= interceptionMarkerIndex
-      )
-    })
-
-    const slots = [...(hasChildrenSlot ? ['children'] : []), ...namedSlots]
-    for (const slot of slots) {
-      const hasMatchedPage = matchedAppPaths.some((appPath) =>
-        isPathInSlot(appPath, parentSegments, slot)
-      )
-      const hasDefault = allAppPaths.has(
-        getDefaultAppPath(parentSegments, slot)
-      )
-
-      if (!hasMatchedPage && !hasDefault && !retainsInterceptionSiblings) {
-        return true
-      }
-    }
-  }
-
-  return false
 }
 
 function splitAppPath(appPath: string): string[] {
