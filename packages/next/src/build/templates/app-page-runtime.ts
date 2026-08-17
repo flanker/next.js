@@ -1136,7 +1136,30 @@ export function createAppPageEntrypoint({
             fallbackMode = FallbackMode.BLOCKING_STATIC_RENDER
           }
 
+          const devPrerenderMatcherOutcome =
+            routeModule.isDev && !isDebugPrerender
+              ? getRequestMeta(req, 'devPrerenderMatcherOutcome')
+              : undefined
+
           if (
+            devPrerenderMatcherOutcome === 'not-found' &&
+            staticPathKey &&
+            !didRespond &&
+            !isDraftMode &&
+            pageIsDynamic &&
+            !isPrerendered
+          ) {
+            if (nextConfig.adapterPath) {
+              return await render404()
+            }
+            throw new NoFallbackError()
+          }
+
+          if (
+            // Ordinary dev requests always use the request-specific render
+            // below. Only production, forced background work, and explicit
+            // shell debugging may enter fallback prerender handling.
+            (isProduction || forceStaticRender || isDebugPrerender) &&
             !isMinimalMode &&
             fallbackMode !== FallbackMode.BLOCKING_STATIC_RENDER &&
             staticPathKey &&
